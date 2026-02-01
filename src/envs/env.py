@@ -411,15 +411,15 @@ class RLGamesEnv:
         # self.last_vel_error = vel_error.clone()
         # self.last_quat_error = quat_error.clone()
         # self.last_omega_error = omega_error.clone()
-        # 无人机负载间距惩罚：当距离小于0.1m才有惩罚，给予-5惩罚
-        distance_threshold = 0.1
+        # 无人机障碍物间距惩罚：当距离小于0.05m才有惩罚，给予-5惩罚
+        distance_threshold = 0.05
         drone_obstacle = self.min_drone_obstacle_dist.min(dim=1).values - self.drone_radius - self.obstacle_r  # (B,)
         drone_obstacle_reward = torch.where(
             drone_obstacle < distance_threshold,
             torch.full_like(drone_obstacle, -5.0),
             torch.zeros_like(drone_obstacle)
         )
-        drone_obstacle_reward *= 0
+        drone_obstacle_reward *= 1
         reward += drone_obstacle_reward
         # 无人机间距惩罚：当距离小于0.1m才有惩罚，-5
         drone_drone_dist = self.min_drone_drone_dist  # (B,)
@@ -552,7 +552,7 @@ class RLGamesEnv:
             dist_to_obs = torch.norm(drone_xy - obs_pos, dim=3)  # (B, N_cables, N)
             self.min_drone_obstacle_dist, _ = torch.min(dist_to_obs, dim=2)          # (B, N_cables)
             # self.min_drone_obstacle_dist = min_dist.min(dim=1).values - self.drone_radius - self.r_payload  # (B,)
-            # done |= (self.min_drone_obstacle_dist < (self.drone_radius + self.obstacle_r + self.collision_tolerance)).any(dim=1)
+            done |= (self.min_drone_obstacle_dist < (self.drone_radius + self.obstacle_r + self.collision_tolerance)).any(dim=1)
             # if (min_dist < (self.drone_radius + self.obstacle_r + self.collision_tolerance)).any():
             #     print("Min distances from drones to obstacles:", min_dist)
             self.env_done[done] += 1
