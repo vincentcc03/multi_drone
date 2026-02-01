@@ -16,7 +16,7 @@ from src.utils.log import TrainingLogger
 import random
 
 # 控制print输出的开关
-ENABLE_PRINT = True  # 设置为False即可关闭所有print
+ENABLE_PRINT = False  # 设置为False即可关闭所有print
 
 # 控制可视化的开关
 ENABLE_VISUALIZATION = True  # 设置为False即可关闭所有可视化
@@ -57,8 +57,6 @@ class RLGamesEnv:
         # 动力学仿真器
         self.payload = PayloadDynamicsSimBatch()
         self.cable = CableDynamicsSimBatch()
-        self.v_dot = self.payload.v_dot 
-        self.omega_dot = self.payload.omega_dot
         self.r_g = self.payload.r_g
         self.r_i = self.cable.r_i
         # 奖励log
@@ -118,7 +116,7 @@ class RLGamesEnv:
         # 终止条件参数
         self.collision_tolerance = self.config.get("collision_tolerance", 0.05)
         self.drone_high_distance = self.config.get("drone_high_distance", 0.5) #无人机间高度碰撞距离
-        self.t_max = self.config.get("t_max", 100.0)
+        self.t_max = 0.75 * 9.8
         self.pos_error_count = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
 
         # episode 计数
@@ -128,7 +126,7 @@ class RLGamesEnv:
         
 
         # obs / act 空间
-        self.obs_dim = 3+6+13*3+1+13+4*8  # rg(3) + 障碍物(6) + 参考负载状态(13)*3 + 无人机半径(1) +真实状态（13）
+        self.obs_dim = 3+6+13*3+1+13+4*14  # rg(3) + 障碍物(6) + 参考负载状态(13)*3 + 无人机半径(1) +真实状态（13）
         self.act_dim = 4 * self.n_cables
         self.action = torch.zeros(self.num_envs, self.n_cables, 4, dtype=torch.float32, device=self.device)
         self.action_smoothness = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
@@ -234,15 +232,15 @@ class RLGamesEnv:
             self.payload.rk4_step(input_force_torque)
 
             print("Payload state:", self.payload.state[0])
-            # 检查负载和绳子状态是否有NaN，返回是第几个状态量有NaN
-            nan_payload = torch.isnan(self.payload.state).any()
-            nan_payload_indices = torch.isnan(self.payload.state).nonzero(as_tuple=True)
-            nan_cable = torch.isnan(self.cable.state).any()
-            if nan_payload :
-                print("NaN detected in payload!")
-                print("NaN indices in payload state:", nan_payload_indices)
-            if nan_cable:
-                print("NaN detected in cable!")
+            # # 检查负载和绳子状态是否有NaN，返回是第几个状态量有NaN
+            # nan_payload = torch.isnan(self.payload.state).any()
+            # nan_payload_indices = torch.isnan(self.payload.state).nonzero(as_tuple=True)
+            # nan_cable = torch.isnan(self.cable.state).any()
+            # if nan_payload :
+            #     print("NaN detected in payload!")
+            #     print("NaN indices in payload state:", nan_payload_indices)
+            # if nan_cable:
+            #     print("NaN detected in cable!")
             # 更新环境计数器
             self.step_counters += 1
             # 打印所有环境当前步数
@@ -980,20 +978,51 @@ class RLGamesEnv:
                         f"Ref[{current_ref_idx_2d_marker}]\n({ref_point_2d[0]:.2f}, {ref_point_2d[1]:.2f})",
                         color='cyan', fontsize=9, weight='bold', ha='center')
 
-            # 负载（用圆表示）- 使用终点中心
+            # 负载（用椭圆表示，考虑倾角）- 使用终点中心
+            end_xy = None
             if len(self.payload_traj_list[env_idx]) > 0:
                 end_xy = np.array(self.payload_traj_list[env_idx])[-1][:2]
-                load_circle = plt.Circle((end_xy[0], end_xy[1]), circle_radius, color='magenta', alpha=0.25, label='Payload (proj)')
-                ax2.add_patch(load_circle)
-                ax2.scatter(end_xy[0], end_xy[1], color='magenta', s=40)
+                # 获取负载的旋转矩阵
+                if len(self.payload_quat_traj_list[0]) > 0:
+                    q_end = torch.from_numpy(self.payload_quat_traj_list[0][-1]).unsqueeze(0)
+                    R_l = quat_to_rot(q_end).squeeze(0).cpu().numpy()
+                else:
+                    R_l = np.eye(3)
+                
+                # 在负载局部XY平面生成圆
+                theta = np.linspace(0, 2*np.pi, 100)
+                circle_local = np.stack([circle_radius*np.cos(theta),
+                                        circle_radius*np.sin(theta),
+                                        np.zeros_like(theta)], axis=1)
+                # 变换到世界系
+                circle_world_3d = (R_l @ circle_local.T).T
+                # 投影到XY平面（只取x,y坐标）
+                circle_proj_xy = circle_world_3d[:, :2] + end_xy
+                
+                # 绘制椭圆投影
+                ax2.plot(circle_proj_xy[:, 0], circle_proj_xy[:, 1], color='magenta', linewidth=2, alpha=0.8, label='Payload (proj)')
+                # 填充椭圆
+                from matplotlib.patches import Polygon
+                poly = Polygon(circle_proj_xy, color='magenta', alpha=0.15, edgecolor='none')
+                ax2.add_patch(poly)
+                ax2.scatter(end_xy[0], end_xy[1], color='magenta', s=40, zorder=5)
 
-            # 无人机（圆）
+            # 无人机（圆）及与负载的连接线
             if hasattr(self, 'drone_pos') and self.drone_pos is not None:
                 drone_positions = self.drone_pos[0].cpu().numpy()
                 for i, pos in enumerate(drone_positions):
                     c = plt.Circle((pos[0], pos[1]), drone_circle_radius, color='orange', alpha=0.4, label='Drones (proj)' if i == 0 else None)
                     ax2.add_patch(c)
-                    ax2.scatter(pos[0], pos[1], color='orange', edgecolors='black', s=30)
+                    ax2.scatter(pos[0], pos[1], color='orange', edgecolors='black', s=30, zorder=5)
+                    
+                    # 无人机与负载的连接线
+                    if attach_world is not None and i < attach_world.shape[0]:
+                        aw_xy = attach_world[i, :2]
+                        ax2.plot([pos[0], aw_xy[0]], [pos[1], aw_xy[1]],
+                                color='gray', linestyle='-', linewidth=0.8, alpha=0.5, zorder=1)
+                    elif end_xy is not None:
+                        ax2.plot([pos[0], end_xy[0]], [pos[1], end_xy[1]],
+                                color='gray', linestyle='-', linewidth=0.8, alpha=0.5, zorder=1)
 
             # 障碍物（圆）
             if len(self.obstacle_pos) > 0:
@@ -1003,9 +1032,9 @@ class RLGamesEnv:
                     ax2.scatter(obs_pos[0], obs_pos[1], color='red', s=30)
 
             # 绘制挂载点投影
-            if attach_world is not None:
+            if attach_world is not None and end_xy is not None:
                 aw_xy = attach_world[:, :2]
-                ax2.scatter(aw_xy[:, 0], aw_xy[:, 1], color='red', s=30, marker='x', label='Attachment (proj)')
+                ax2.scatter(aw_xy[:, 0], aw_xy[:, 1], color='red', s=30, marker='x', label='Attachment (proj)', zorder=5)
 
             # 格式化轴
             ax2.set_xlabel('X (m)')
