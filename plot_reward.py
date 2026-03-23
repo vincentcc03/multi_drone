@@ -8,7 +8,7 @@ import matplotlib.pyplot as plt
 import sys
 import os
 
-def plot_reward_from_log(log_file):
+def plot_reward_from_log(log_file, show_plot=True):
     """
     从日志文件读取数据并绘制所有列的图像
     
@@ -84,29 +84,52 @@ def plot_reward_from_log(log_file):
     plt.savefig(output_file, dpi=150, bbox_inches='tight')
     print(f"\n图像已保存到: {output_file}")
     
-    plt.show()
+    if show_plot:
+        plt.show()
+    else:
+        plt.close(fig)
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
-        log_file = sys.argv[1]
+        log_files = [sys.argv[1]]
     else:
-        # 默认读取最新的日志文件
+        # 默认读取最新的 5 个日志文件
         log_dir = "log"
         if os.path.exists(log_dir):
             log_files = [f for f in os.listdir(log_dir) if f.startswith('training_log_') and f.endswith('.txt')]
             if log_files:
                 log_files.sort(reverse=True)
-                log_file = os.path.join(log_dir, log_files[0])
-                print(f"读取最新日志文件: {log_file}")
+                selected = log_files[:5]
+                log_files = [os.path.join(log_dir, f) for f in selected]
+                print("读取最新 5 次日志文件:")
+                for file in log_files:
+                    print(f"  - {file}")
             else:
                 print(f"在 {log_dir} 目录中未找到日志文件")
                 sys.exit(1)
         else:
             print(f"日志目录 {log_dir} 不存在")
             sys.exit(1)
-    
-    if os.path.exists(log_file):
-        plot_reward_from_log(log_file)
+
+    if len(log_files) == 1:
+        if os.path.exists(log_files[0]):
+            plot_reward_from_log(log_files[0], show_plot=True)
+        else:
+            print(f"文件不存在: {log_files[0]}")
+            sys.exit(1)
     else:
-        print(f"文件不存在: {log_file}")
-        sys.exit(1)
+        # 批量绘图时不逐个弹窗，全部保存后统一提示
+        plotted_count = 0
+        for log_file in log_files:
+            if not os.path.exists(log_file):
+                print(f"跳过不存在的文件: {log_file}")
+                continue
+            print(f"\n开始绘制: {log_file}")
+            plot_reward_from_log(log_file, show_plot=False)
+            plotted_count += 1
+
+        if plotted_count == 0:
+            print("没有可绘制的日志文件")
+            sys.exit(1)
+
+        print(f"\n已完成 {plotted_count} 个日志文件的绘图并保存。")

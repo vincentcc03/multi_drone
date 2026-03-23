@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 import numpy as np
 import os
 import matplotlib.pyplot as plt
@@ -41,17 +42,13 @@ class RLGamesEnv:
         self.logger = TrainingLogger()
         self.reward = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         # 奖励相关
-        self.last_dis = torch.zeros(self.num_envs, dtype=torch.double, device=self.device)
-        self.last_pos_error = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
-        self.last_vel_error = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
-        self.last_quat_error = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
-        self.last_omega_error = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
-        self.angles = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
+        self.quat_error = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self.pos_error_all = torch.zeros(self.num_envs, 101, dtype=torch.float32, device=self.device)
         self.pos_error_1 = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self.achieve_num = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.payload_obstacle_min_dist = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self.min_drone_obstacle_dist = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
+        self.min_drone_obstacle_dist_scalar = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self.min_drone_drone_dist = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self.traj_point_achieved = torch.zeros(self.num_envs, 101, dtype=torch.bool, device=self.device) #(B, 101)轨迹点达成情况
         # 动力学仿真器
@@ -85,12 +82,17 @@ class RLGamesEnv:
         # 可视化
         self.visualizer = DroneVisualization()
         self.ref_position = self.ref_traj['Ref_xl'][:, 0:3]  # 仅位置部分
+        self.run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.payload_save_dir = os.path.join("results", f"payload_{self.run_timestamp}")
+        os.makedirs(self.payload_save_dir, exist_ok=True)
         self.payload_traj_list = []
         self.payload_quat_traj_list = []
         for _ in range(self.num_envs):
             self.payload_traj_list.append([])
             self.payload_quat_traj_list.append([])
         self.env_done = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.plot_every_n_resets = int(self.config.get("plot_every_n_resets", 10))
+        self.env0_reset_count = 0
         
         
         # 绳子初始状态
@@ -115,9 +117,12 @@ class RLGamesEnv:
         
         # 终止条件参数
         self.collision_tolerance = self.config.get("collision_tolerance", 0.05)
+        self.rope_sample_points = int(self.config.get("rope_sample_points", 10))
+        self.rope_collision_threshold = self.config.get("rope_collision_threshold", self.collision_tolerance)
         self.drone_high_distance = self.config.get("drone_high_distance", 0.5) #无人机间高度碰撞距离
         self.t_max = 0.75 * 9.8
         self.pos_error_count = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.min_rope_rope_dist = torch.full((self.num_envs,), float('inf'), dtype=torch.float32, device=self.device)
 
         # episode 计数
         self.current_point_indices = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
@@ -126,7 +131,7 @@ class RLGamesEnv:
         
 
         # obs / act 空间
-        self.obs_dim = 3+6+13*3+1+13+4*14  # rg(3) + 障碍物(6) + 参考负载状态(13)*3 + 无人机半径(1) +真实状态（13）
+        self.obs_dim = 3+6+13*3+1+13+4*14+1+5  # 原始观测 + quat_error/current_point/achieve_point/min_drone_drone/min_drone_obstacle
         self.act_dim = 4 * self.n_cables
         self.action = torch.zeros(self.num_envs, self.n_cables, 4, dtype=torch.float32, device=self.device)
         self.action_smoothness = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
@@ -145,8 +150,13 @@ class RLGamesEnv:
         if reset_mask.any():
         
             # 向量化重置（性能更好）
-            if reset_mask[0]:  # 如果第一个环境需要重置，清空其轨迹记录器
-                self.draw_payload_traj_list()
+            if reset_mask[0]:
+                self.env0_reset_count += 1
+                if self.env0_reset_count % self.plot_every_n_resets == 0:
+                    self.draw_payload_traj_list()
+                else:
+                    self.payload_traj_list[0].clear()
+                    self.payload_quat_traj_list[0].clear()
                 
             num_reset = reset_mask.sum().item()
             
@@ -175,22 +185,19 @@ class RLGamesEnv:
             cable_init_expanded = self.cable_init_state.unsqueeze(0).expand(num_reset, -1, -1).to(self.device)
             
             # 批量重置
+            # 负载初始速度设为第十个参考点的速度
             self.payload.state[reset_mask] = payload_init_expanded  # 用自定义初始位置赋值
+            self.payload.state[reset_mask, 3:6] = self.ref_xl[10, 3:6]  # 设置初始速度为第十个参考点的速度
             self.cable.state[reset_mask] = cable_init_expanded
             self.reward[reset_mask] = 0.0
             self.pos_error_count[reset_mask] = 0
             self.traj_progress[reset_mask] = 0
             self.env_done[reset_mask] = 0
             
-            # 修正：last_dis计算改为当前初始位置到最后参考点的距离
-            # self.last_dis[reset_mask] = torch.norm(self.payload.state[reset_mask, 0:3] - torch.tensor(self.ref_traj['Ref_xl'][-1][0:3], device=self.device), dim=1)
-            
-            self.last_pos_error[reset_mask] = 0.0
-            self.last_vel_error[reset_mask] = 0.0
-            self.last_quat_error[reset_mask] = 0.0
-            self.last_omega_error[reset_mask] = 0.0
-            self.angles[reset_mask] = 0.0
+            self.quat_error[reset_mask] = 0.0
             self.achieve_num[reset_mask] = 0
+            self.min_drone_obstacle_dist_scalar[reset_mask] = 0.0
+            self.min_drone_drone_dist[reset_mask] = 0.0
             self.traj_point_achieved[reset_mask] = False
             self.traj_reward_count[reset_mask] = 0
             
@@ -215,14 +222,14 @@ class RLGamesEnv:
         action = torch.as_tensor(action, dtype=torch.float32, device=self.device)
         action = action.view(B, N, 4)
         # 每五步更新一次action
-        update_mask = (self.step_counters % 5 == 0)
-        action = torch.where(update_mask.unsqueeze(-1).unsqueeze(-1), action, self.action)
+        # update_mask = (self.step_counters % 5 == 0)
+        # action = torch.where(update_mask.unsqueeze(-1).unsqueeze(-1), action, self.action)
         self.action_smoothness = -torch.norm(action - self.action, dim=(1,2))
         self.action = action
         print("Action:", self.action[0])
 
         # 动力学仿真,一次推进4步
-        for _ in range(4):
+        for _ in range(16):
             self.cable.rk4_step(action)
             
             q_l = self.payload.state[:, 6:10]
@@ -230,17 +237,7 @@ class RLGamesEnv:
             input_force_torque = self.cable.compute_force_torque(R_l)
             print("Input force and torque to payload:", input_force_torque[0])
             self.payload.rk4_step(input_force_torque)
-
             print("Payload state:", self.payload.state[0])
-            # # 检查负载和绳子状态是否有NaN，返回是第几个状态量有NaN
-            # nan_payload = torch.isnan(self.payload.state).any()
-            # nan_payload_indices = torch.isnan(self.payload.state).nonzero(as_tuple=True)
-            # nan_cable = torch.isnan(self.cable.state).any()
-            # if nan_payload :
-            #     print("NaN detected in payload!")
-            #     print("NaN indices in payload state:", nan_payload_indices)
-            # if nan_cable:
-            #     print("NaN detected in cable!")
             # 更新环境计数器
             self.step_counters += 1
             # 打印所有环境当前步数
@@ -265,8 +262,8 @@ class RLGamesEnv:
         # print(f"max reward: {max_reward}")
         self.reset()
         # 检查哪些9U环境需要更新轨迹点
-        update_mask = (self.step_counters % int(self.interval) == 0)
-        self.current_point_indices[update_mask] += 1
+        # update_mask = (self.step_counters % int(self.interval) == 0)
+        self.current_point_indices = self.step_counters // self.interval 
         print(f"Current point indices: {self.current_point_indices}")
         obs = self._get_obs()
         self.logger.log_step(
@@ -296,6 +293,7 @@ class RLGamesEnv:
 
     def _compute_reward(self, action):
         B = self.num_envs
+        reward = torch.zeros(B, dtype=torch.float32, device=self.device)
         # 当前负载状态
         state = self.payload.state  # (B, 13)
         p_l = state[:, 0:3]         # (B, 3)
@@ -327,6 +325,18 @@ class RLGamesEnv:
         q_l_ref3 = ref_xl_batch3[:, 6:10]
         omega_l_ref3 = ref_xl_batch3[:, 10:13]    
         
+        # 误差计算
+        pos_error = torch.norm(p_l - p_l_ref1, dim=1)+ torch.norm(p_l - p_l_ref2, dim=1)*0.5 + torch.norm(p_l - p_l_ref3, dim=1) *0.25
+        vel_error = torch.norm(v_l - v_l_ref1, dim=1) + torch.norm(v_l - v_l_ref2, dim=1)*0.5 + torch.norm(v_l - v_l_ref3, dim=1) *0.25
+        # 姿态误差改为“水平倾角”：只约束圆盘保持水平，忽略平面内旋转（yaw）
+        R_l = quat_to_rot(q_l)  # (B, 3, 3), 负载坐标系到世界坐标系
+        body_z_world = R_l[:, :, 2]  # 圆盘法向量（负载局部 z 轴）在世界系中的方向
+        tilt_cos = torch.clamp(torch.abs(body_z_world[:, 2]), -1.0, 1.0)
+        quat_error = torch.acos(tilt_cos)  # 弧度误差 ∈ [0, π/2]
+        self.quat_error = quat_error
+        
+        omega_error = torch.norm(omega_l - omega_l_ref1, dim=1) + torch.norm(omega_l - omega_l_ref2, dim=1)*0.5 + torch.norm(omega_l - omega_l_ref3, dim=1) *0.25
+        
         # 计算每个环境当前位置与轨迹上所有点的距离 (B, T)
         T = self.ref_xl.shape[0] #101
         # self.ref_xl[:,0:3] -> (T,3), p_l.unsqueeze(1) -> (B,1,3) -> broadcast -> (B,T,3)
@@ -342,30 +352,35 @@ class RLGamesEnv:
         achieve_num = self.traj_point_achieved.sum(dim=1)  # (B,)
         mask = max_id > pre_max_idx
         new_point_reward = mask.float() * 10
+        # 如果姿态误差小于0.2new_point_reward就翻倍
+        new_point_reward = torch.where(quat_error < 0.2, new_point_reward * 1.5, new_point_reward)
+        self.reward_log[6] = quat_error[0]*180/3.1415
         # 如果achieve_num没达到17就不给奖励
         new_point_reward = torch.where(achieve_num < 20, torch.zeros_like(new_point_reward), new_point_reward)
         self.achieve_num = achieve_num
-        reward = new_point_reward 
+        # 如果achieve_num<= current_point_indices-5 奖励只有0.8倍，相差十个点 0.5倍 相差十五个点 0.3倍
+        new_point_reward = torch.where(achieve_num <= self.current_point_indices-5, new_point_reward * 0.8, new_point_reward)
+        new_point_reward = torch.where(achieve_num <= self.current_point_indices-10, new_point_reward * 0.5, new_point_reward)
+        new_point_reward = torch.where(achieve_num <= self.current_point_indices-15, new_point_reward * 0.3, new_point_reward)
+        reward += new_point_reward 
         self.reward_log[7] = new_point_reward[0]
-        
-        
+        # 初始速度奖励：
+        # step < 80 -> 使用第10个参考点速度
+        # 80 < step < 160 -> 使用第20个参考点速度
+        # 其余步数 -> 不给该项奖励
+        early_stage_mask = self.step_counters < 80
+        mid_stage_mask = (self.step_counters > 80) & (self.step_counters < 160)
+        stage_mask = early_stage_mask | mid_stage_mask
 
-        
-        # 误差计算
-        pos_error = torch.norm(p_l - p_l_ref1, dim=1)+ torch.norm(p_l - p_l_ref2, dim=1)*0.5 + torch.norm(p_l - p_l_ref3, dim=1) *0.25
-        vel_error = torch.norm(v_l - v_l_ref1, dim=1) + torch.norm(v_l - v_l_ref2, dim=1)*0.5 + torch.norm(v_l - v_l_ref3, dim=1) *0.25
-        # 如果速度误差很小，给予5的奖励，如果achieve_num没达到17就不给奖励
-        v_error_reward = torch.where(vel_error < 0.1, torch.full_like(vel_error, 5.0), torch.zeros_like(vel_error))
-        v_error_reward = torch.where(achieve_num < 20, torch.zeros_like(v_error_reward), v_error_reward)
-        # reward += v_error_reward
-        # 四元数误差计算 计算三个相加 没做
-        cos_half_theta = torch.abs(torch.sum(q_l * q_l_ref1, dim=1))
-        cos_half_theta = torch.clamp(cos_half_theta, -1.0, 1.0)
-        delta_theta = 2.0 * torch.acos(cos_half_theta)  # 弧度误差 ∈ [0, π]
-        quat_error = delta_theta
-        
-        omega_error = torch.norm(omega_l - omega_l_ref1, dim=1) + torch.norm(omega_l - omega_l_ref2, dim=1)*0.5 + torch.norm(omega_l - omega_l_ref3, dim=1) *0.25
-        # print ("p_l_ref:", p_l_ref)
+        ref_vel_10 = self.ref_xl[10, 3:6].unsqueeze(0).expand(B, -1)
+        ref_vel_20 = self.ref_xl[20, 3:6].unsqueeze(0).expand(B, -1)
+        current_ref_vel = torch.where(early_stage_mask.unsqueeze(1), ref_vel_10, ref_vel_20)
+
+        vel_error_start = torch.norm(v_l - current_ref_vel, dim=1)
+        reward_start_vel = torch.exp(-2 * vel_error_start)
+        reward_start_vel = torch.where(stage_mask, reward_start_vel, torch.zeros_like(reward_start_vel))
+        # reward += reward_start_vel
+        # self.reward_log[2] = reward_start_vel[0]      
         # print(f"Position errors: {pos_error}")
         # print(f"Velocity errors: {vel_error}")
         # print(f"Quaternion errors: {quat_error}")
@@ -381,7 +396,7 @@ class RLGamesEnv:
         # 统计每个环境满足traj_reward条件的次数
         self.traj_reward_count += traj_reward_mask.long()
 
-        reward += traj_reward
+        # reward += traj_reward
 
         # self.reward_log[7] = traj_reward[0]
         # pos_error = pos_error_all.min(dim=1).values
@@ -402,84 +417,39 @@ class RLGamesEnv:
 
         self.reward_log[0] = reward_pos[0]
         self.reward_log[1] = reward_vel[0]
-        self.reward_log[2] = reward_quat[0]
-        self.reward_log[3] = reward_omega[0]
+        # self.reward_log[2] = reward_quat[0]
+        # self.reward_log[3] = reward_omega[0]
         reward += reward_pos + reward_vel + reward_quat + reward_omega
-        # self.last_pos_error = pos_error.clone()
-        # self.last_vel_error = vel_error.clone()
-        # self.last_quat_error = quat_error.clone()
-        # self.last_omega_error = omega_error.clone()
-        # 无人机障碍物间距惩罚：当距离小于0.05m才有惩罚，给予-5惩罚
-        distance_threshold = 0.05
+        # 无人机避障连续惩罚：距离越近惩罚越大，距离足够远时惩罚平滑趋近于0
+        safe_distance = self.config.get("avoid_safe_distance", 0.05)
+        avoid_sigma = self.config.get("avoid_penalty_sigma", 0.02)
+        obs_avoid_weight = self.config.get("obs_avoid_weight", 1.0)
+        drone_avoid_weight = self.config.get("drone_avoid_weight", 5.0)
+
         drone_obstacle = self.min_drone_obstacle_dist.min(dim=1).values - self.drone_radius - self.obstacle_r  # (B,)
-        drone_obstacle_reward = torch.where(
-            drone_obstacle < distance_threshold,
-            torch.full_like(drone_obstacle, -5.0),
-            torch.zeros_like(drone_obstacle)
-        )
-        drone_obstacle_reward *= 1
+        drone_obstacle_reward = -obs_avoid_weight * F.softplus((safe_distance - drone_obstacle) / avoid_sigma)
         reward += drone_obstacle_reward
-        # 无人机间距惩罚：当距离小于0.1m才有惩罚，-5
+
+        # 无人机间连续避障惩罚：同样使用平滑函数避免分段跳变
         drone_drone_dist = self.min_drone_drone_dist  # (B,)
-        drone_drone_dist_reward = torch.where(
-            drone_drone_dist < distance_threshold,
-            torch.full_like(drone_drone_dist, -5.0),
-            torch.zeros_like(drone_drone_dist)
-        )
+        drone_drone_dist_reward = -drone_avoid_weight * F.softplus((safe_distance - drone_drone_dist) / avoid_sigma)
         # drone_drone_dist_reward *= 0
         reward += drone_drone_dist_reward
         
-        # 角度惩罚
-        angle_reward = -self.angles*0.4
-        # reward += angle_reward
-        # 高度惩罚
-        height_reward = -abs(0.5 - p_l[:, 2])
-        # reward += height_reward * 0.1
         self.reward_log[4] = drone_obstacle_reward[0]
         self.reward_log[5] = drone_drone_dist_reward[0]
-        
-        
-        
-        # 进度奖励
-        # pos_errornow = torch.norm(p_l - p_l_ref2, dim=1)
-        # reach = pos_errornow < 0.05
-        # last_progress = self.traj_progress.clone()
-        # self.traj_progress[reach] = self.current_point_indices[reach]
-        # first_reach = (self.traj_progress != last_progress) & (self.current_point_indices > 11)
-        # # 第一次到达了这个
-        # reward += first_reach.float() * 50
 
-        # 终止惩罚，到达轨迹点个数越多越好
-        # penalty_mask = (self.done & (self.env_done == 1) | (self.env_done == 6)|(self.env_done == 7))  # 因碰撞或拉力过大终止
-        # penalty_mask = self.done 
-        # traj_progress_reward = penalty_mask.float() * (self.traj_point_achieved.sum(dim=1)/100 - 1) * 300
-        # reward += traj_progress_reward
-        # self.reward_log[7] = traj_progress_reward[0]
-        # # 高度下降惩罚
-        # reward += (0.5-p_l[:, 2]) * -1 
         # 终点距离奖励
         end_pos = torch.tensor(self.ref_traj['Ref_xl'][-1][0:3], device=self.device)
         dis_to_end = torch.norm(p_l - end_pos, dim=1)
         self.end_pos_reward =  -dis_to_end
-        # reward += self.end_pos_reward
-        
-        # dis_to_end = torch.norm(p_l - torch.tensor(self.ref_traj['Ref_xl'][-1][0:3], device=self.device), dim=1)
-        # self.end_pos_reward = (0.99*self.last_dis - dis_to_end) * 10 
-        # self.last_dis = dis_to_end.clone()
-        # reward = self.end_pos_reward
-        # reward += 0.01
-        # 可选：添加额外奖励项
-        # 1. 到达目标点的奖励
-        # if pos_error.min() < 0.1:  # 到达目标附近
-        #     reward += 100 * dt
     
         # 动作平滑奖励
         self.action_smoothness *= 0.1
         self.action_smoothness *= 0
         # progress_reward = self.config.get("progress_reward", 1)
-        # reward += progress_reward * dt
-        reward += self.action_smoothness
-        self.reward_log[6] = self.action_smoothness[0]
+        # reward += self.action_smoothness
+        # self.reward_log[6] = self.action_smoothness[0]
         # print(f"action_smoothness: {self.action_smoothness[0].item():.4f}, end_pos_reward: {self.end_pos_reward[0].item():.4f}")
         # print(f"Reward components : {reward_pos.mean().item():.6f}, {reward_vel.mean().item():.6f}, {reward_quat.mean().item():.6f}, {reward_omega.mean().item():.6f}")
         
@@ -490,47 +460,14 @@ class RLGamesEnv:
         current_pos = self.payload.state[:, 0:3]   # (B, 3)
         # 每个环境一个 done 标志
         done = torch.zeros(B, dtype=torch.bool, device=self.device)
-        # NaN 检查：负载或绳子状态出现 NaN 则直接终止该环境
-        # payload_nan = torch.isnan(self.payload.state).any(dim=1)
-        # rope_state_flat = self.cable.state.reshape(B, -1)
-        # rope_nan = torch.isnan(rope_state_flat).any(dim=1)
-        # done = payload_nan | rope_nan
+        # 绳子-绳子碰撞检测：每根绳子均匀采样点，计算绳间最短距离
+        self.min_rope_rope_dist = self._compute_min_rope_rope_distance()
+        done |= (self.min_rope_rope_dist < self.rope_collision_threshold)
         self.env_done[done] += 1
         # 负载速度约束 大于3m/s
         load_velocity = self.payload.state[:, 3:6]  # (B, 3)
-        done |= (torch.norm(load_velocity, dim=1) > 3.0)
+        done |= (torch.norm(load_velocity, dim=1) > 3)
         self.env_done[done] += 1
-        # 无人机位置约束
-        # pay_load_height = current_pos[:, 2]  # (B, N_cables)
-        # done |= (self.drone_pos[:, :, 2] < pay_load_height[:, None]).any(dim=1)
-        # self.env_done[done] += 1
-        # # 1. 位置误差终止条件 - 为每个环境使用独立的轨迹索引
-        
-        # for i in range(B):
-        #     next_idx = min(self.current_point_indices[i].item() + 1, len(self.ref_traj['Ref_xl']) - 1)
-        #     ref_xl = torch.tensor(self.ref_traj['Ref_xl'][next_idx], 
-        #                         dtype=torch.float32, device=self.device)
-        #     ref_pos = ref_xl[0:3]  # (3,)
-        #     pos_error = torch.norm(current_pos[i] - ref_pos)  # scalar
-        #     if pos_error > self.config.get("pos_error_threshold", 0.25):  # 位置误差过大
-        #         self.pos_error_count[i] += 1
-
-        #     if self.pos_error_count[i] >= self.config.get("pos_error_count", 5):  # 连续5步误差过大
-        #         done[i] = True
-        #         print(f"Env {i} done due to position error. Count: {self.pos_error_count[i].item()}")
-        # print("pos error counts:", self.pos_error_count)
-        # if done.all():
-        #     print("Position errors:")
-        # 2. 负载高度终止条件（负载高度小于等于0）
-        payload_height = current_pos[:, 2]  # Z坐标 (B,)
-
-        # done |= (payload_height <= 0.4)
-        # self.env_done[done] += 1
-        # if (payload_height <= 0.0).any():
-        #     # print("payload heights:", payload_height)
-        # if done.all():
-            # print("Payload heights:")
-            # print("payload_state:", self.payload.state)
         # 3. 障碍物碰撞检测（假设 self.obstacle_pos 是 (N, 2)，平面上 N 个障碍物）
         if len(self.obstacle_pos) > 0:
             obs_pos = self.obstacle_pos.to(self.device)        # (N, 2)
@@ -549,6 +486,7 @@ class RLGamesEnv:
             obs_pos = obs_pos.unsqueeze(1)                     # (B, 1, N, 2)
             dist_to_obs = torch.norm(drone_xy - obs_pos, dim=3)  # (B, N_cables, N)
             self.min_drone_obstacle_dist, _ = torch.min(dist_to_obs, dim=2)          # (B, N_cables)
+            self.min_drone_obstacle_dist_scalar = self.min_drone_obstacle_dist.min(dim=1).values
             # self.min_drone_obstacle_dist = min_dist.min(dim=1).values - self.drone_radius - self.r_payload  # (B,)
             done |= (self.min_drone_obstacle_dist < (self.drone_radius + self.obstacle_r + self.collision_tolerance)).any(dim=1)
             # if (min_dist < (self.drone_radius + self.obstacle_r + self.collision_tolerance)).any():
@@ -556,6 +494,8 @@ class RLGamesEnv:
             self.env_done[done] += 1
             # if done.all():
                 # print("Min distances from drones to obstacles:")
+        else:
+            self.min_drone_obstacle_dist_scalar = torch.zeros(B, dtype=torch.float32, device=self.device)
                 
             # ------------------ 无人机-无人机碰撞检测 ------------------
         drone_pos_xyz = self.drone_pos  # (B, N, 3)
@@ -571,37 +511,18 @@ class RLGamesEnv:
         # 判断是否碰撞：任意两架无人机的距离小于安全阈值则判定碰撞
         collision_threshold = 2.5 * self.drone_radius + self.collision_tolerance
         self.min_drone_drone_dist = dist_masked.min(dim=2).values.min(dim=1).values - self.drone_radius * 2
-
         collision = dist_masked < collision_threshold  # (B, N, N)
         # 若任意两架无人机碰撞，则该环境 done = True
         done |= collision.any(dim=(1, 2))
-        
-        self.env_done[done] += 1
-
-                    
+        self.env_done[done] += 1   
         # 4. 绳子拉力终止条件
         done |= ((self.cable.T > self.t_max) | (self.cable.T < 0.0)).any(dim=1)
         # if (self.cable.T > self.t_max).any():
         #     print("Max cable tensions:", self.cable.T.max(dim=1).values)
         self.env_done[done] += 1
-        # 绳子夹角终止条件
-        # curr_dir = self.cable.dir  # (B, N, 3)
-        # init_dir = self.cable_init_state[:, 0:3]  # (N, 3)
-        # init_dir = init_dir.unsqueeze(0).expand(B, -1, -1).to(self.device)  # (B, N, 3)
-        # cos_angle = torch.clamp((curr_dir * init_dir).sum(dim=2), -1.0, 1.0)  # (B, N)
-        # angles = torch.acos(cos_angle)  # (B, N), 单位：弧度
-        # max_allowed = torch.pi / 2  # 90 度
-        # # done |= (angles > max_allowed).any(dim=1)
-        # self.angles = angles.max(dim=1).values
-        # self.env_done[done] += 1
-        # if done.all():
-        #     print("Max cable tensions:") 
         # 时间终止条件
         done |= (self.current_point_indices >= len(self.ref_traj['Ref_xl']) - 1)
         self.env_done[done] += 1
-        # 离终点距离最大偏移终止条件
-        # dis_to_end = torch.norm(current_pos - torch.tensor(self.ref_traj['Ref_xl'][-1][0:3], device=self.device), dim=1)
-        # done |= (dis_to_end > 5)
         # 偏离轨迹过远终止条件，
         pos_error_all_min = self.pos_error_all.min(dim=1).values
         # done |= (self.pos_error_1 > 1.0)
@@ -610,6 +531,39 @@ class RLGamesEnv:
             
         info = []
         return done, info
+
+    def _compute_min_rope_rope_distance(self):
+        """返回每个环境中任意两根绳子之间的最短采样点距离，形状 (B,)。"""
+        B = self.num_envs
+        N = self.n_cables
+        if N < 2:
+            return torch.full((B,), float('inf'), dtype=torch.float32, device=self.device)
+
+        # 计算绳子两端点：负载挂载点与无人机位置（世界坐标）
+        p_load = self.payload.state[:, 0:3]  # (B, 3)
+        q_load = self.payload.state[:, 6:10]  # (B, 4)
+        R_l = quat_to_rot(q_load)  # (B, 3, 3)
+        attach_world = torch.einsum('bij,nj->bni', R_l, self.cable.r_i) + p_load.unsqueeze(1)  # (B, N, 3)
+
+        # 每根绳子等距采样 S 个点（包含两端）
+        S = max(self.rope_sample_points, 2)
+        t = torch.linspace(0.0, 1.0, steps=S, device=self.device, dtype=torch.float32).view(1, 1, S, 1)
+        rope_points = attach_world.unsqueeze(2) + (self.drone_pos - attach_world).unsqueeze(2) * t  # (B, N, S, 3)
+
+        # 两两绳子的采样点距离: (B, N, N, S, S)
+        points_i = rope_points.unsqueeze(2).unsqueeze(4)
+        points_j = rope_points.unsqueeze(1).unsqueeze(3)
+        pairwise_point_dist = torch.norm(points_i - points_j, dim=-1)
+
+        # 每对绳子的最短距离: (B, N, N)
+        min_dist_per_rope_pair = pairwise_point_dist.min(dim=-1).values.min(dim=-1).values
+
+        # 忽略同一根绳子与自身的距离
+        diag_mask = torch.eye(N, dtype=torch.bool, device=self.device).unsqueeze(0)
+        min_dist_per_rope_pair = min_dist_per_rope_pair.masked_fill(diag_mask, float('inf'))
+
+        # 每个环境所有绳对中的最小值: (B,)
+        return min_dist_per_rope_pair.min(dim=2).values.min(dim=1).values
 
     def _get_obs(self):
         B = self.num_envs
@@ -637,8 +591,29 @@ class RLGamesEnv:
         # 4️⃣ drone_radius (B, 1)
         drone_radius = torch.full((B, 1), float(self.drone_radius), device=self.device)
         rope_state = self.cable.state.reshape(B, -1)
+        time_step = self.step_counters.unsqueeze(1).float() / 100  # 归一化时间步
+
+        quat_error = self.quat_error.unsqueeze(1)
+        current_point = self.current_point_indices.unsqueeze(1).float()
+        achieve_point = self.achieve_num.unsqueeze(1).float()
+        min_drone_drone = self.min_drone_drone_dist.unsqueeze(1)
+        min_drone_obstacle = self.min_drone_obstacle_dist_scalar.unsqueeze(1)
+
         # 5️⃣ 拼接观测向量
-        obs = torch.cat([r_g, self.payload.state, obstacle_info, ref_xl_batch, drone_radius, rope_state], dim=1)
+        obs = torch.cat([
+            r_g,
+            self.payload.state,
+            obstacle_info,
+            ref_xl_batch,
+            drone_radius,
+            rope_state,
+            time_step,
+            quat_error,
+            current_point,
+            achieve_point,
+            min_drone_drone,
+            min_drone_obstacle
+        ], dim=1)
         return obs
 
 
@@ -701,21 +676,20 @@ class RLGamesEnv:
         self.payload_quat_traj_list[0].append(self.payload.state[0, 6:10].cpu().numpy())
 
     def draw_payload_traj_list(self):
-        """绘制第一个环境的负载3D轨迹并保存到results/payload目录
+        """绘制第一个环境的负载3D轨迹并保存到本次运行的results/payload_时间戳目录
            更新：
            - 负载用一个圆表示（圆在负载自身局部 XY 平面上，随四元数旋转）
            - 绳子挂载点使用 self.r_i（负载局部坐标），在图中绘制为点
            - 无人机用圆表示，半径由 self.drone_radius 指定（默认 0.125）
-           - 在绘制完 3D 图后，额外绘制一张俯视图（XY 平面投影），负载/无人机/障碍物用不同颜色圆圈
-           - 两张图片都保存到 results/payload 目录，文件名带时间戳
+              - 在绘制完 3D 图后，额外绘制一张俯视图（XY 平面投影），负载/无人机/障碍物用不同颜色圆圈
+              - 两张图片都保存到本次运行的 results/payload_时间戳 目录
         """
         if not self.payload_traj_list or len(self.payload_traj_list[0]) == 0:
             print("No trajectory data to plot for environment 0")
             return
 
-        # 创建保存目录
-        save_dir = "results/payload"
-        os.makedirs(save_dir, exist_ok=True)
+        save_dir = self.payload_save_dir
+        plot_timestamp = datetime.now().strftime("%m%d_%H%M%S_%f")
 
         # ----- 3D 图 -----
         fig = plt.figure(figsize=(12, 8))
@@ -929,8 +903,7 @@ class RLGamesEnv:
         ax.set_ylim([-1,3])
         ax.set_zlim([0, 4])
 
-        timestamp = datetime.now().strftime("%m%d_%H%M%S")
-        filename_3d = f"{timestamp}.png"
+        filename_3d = f"{plot_timestamp}.png"
         filepath_3d = os.path.join(save_dir, filename_3d)
 
         plt.tight_layout()
@@ -1102,14 +1075,15 @@ class RLGamesEnv:
                 f"Payload-Obs: {payload_to_obs_dist_2d:.3f}m\n"
                 f"Drone-Obs(min): {drone_to_obs_dist_2d:.3f}m\n"
                 f"Drone-Drone(min): {drone_to_drone_dist_2d:.3f}m\n"
-                f"Min Dist to Traj: {min_pos_error_all_2d:.3f}m"
+                f"Min Dist to Traj: {min_pos_error_all_2d:.3f}m\n"
+                f"angle: {self.quat_error[0]*57.3:.2f} deg"
             )
             
             # 在图上添加状态文本，放在右下角
             ax2.text(0.98, 0.02, state_text_2d, transform=ax2.transAxes,
                      fontsize=7, verticalalignment='bottom', horizontalalignment='right',
                      bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.7))
-            filename_2d = f"payload_trajectory_env0_topdown_{timestamp}_steps{self.step_counters[0].item()}.png"
+            filename_2d = f"payload_trajectory_env0_topdown_{plot_timestamp}_steps{self.step_counters[0].item()}.png"
             filepath_2d = os.path.join(save_dir, filename_2d)
             plt.tight_layout()
             plt.savefig(filepath_2d, dpi=300, bbox_inches='tight')
