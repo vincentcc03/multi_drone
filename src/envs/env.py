@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
 import time
 from datetime import datetime
+import tempfile
 from rl_games.common import env_configurations
 from src.utils.load_traj import generate_complete_trajectory
 from src.envs.dynamics.payload_dynamics import PayloadDynamicsSimBatch
@@ -38,7 +39,15 @@ class RLGamesEnv:
         self.num_envs = num_envs
         self.dt = self.config.get("dt")
         self.done = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
-        self.logger = TrainingLogger()
+        
+        # 创建带时间戳的输出目录，避免多个任务的文件相互覆盖
+        self.run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.output_dir = f"results/runs/{self.run_timestamp}"
+        self.payload_output_dir = os.path.join(self.output_dir, "payload")
+        os.makedirs(self.payload_output_dir, exist_ok=True)
+        print(f"Output directory: {self.output_dir}")
+        
+        self.logger = TrainingLogger(log_dir=self.output_dir)
         self.reward = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         # 奖励相关
         self.last_dis = torch.zeros(self.num_envs, dtype=torch.double, device=self.device)
@@ -53,6 +62,7 @@ class RLGamesEnv:
         self.payload_obstacle_min_dist = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self.min_drone_obstacle_dist = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
         self.min_drone_drone_dist = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
+        self.min_rope_rope_dist = torch.full((self.num_envs,), float('inf'), dtype=torch.float32, device=self.device)
         self.traj_point_achieved = torch.zeros(self.num_envs, 101, dtype=torch.bool, device=self.device) #(B, 101)轨迹点达成情况
         # 动力学仿真器
         self.payload = PayloadDynamicsSimBatch()
@@ -83,7 +93,7 @@ class RLGamesEnv:
         self.traj_reward_count = torch.zeros(self.num_envs, dtype=torch.long, device=self.device) #每个环境traj_reward满足条件的次数
 
         # 可视化
-        self.visualizer = DroneVisualization()
+        self.visualizer = DroneVisualization(save_dir=self.payload_output_dir)
         self.ref_position = self.ref_traj['Ref_xl'][:, 0:3]  # 仅位置部分
         self.payload_traj_list = []
         self.payload_quat_traj_list = []
@@ -91,6 +101,18 @@ class RLGamesEnv:
             self.payload_traj_list.append([])
             self.payload_quat_traj_list.append([])
         self.env_done = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.last_done_reason_env0 = "running"
+        
+        # GIF 输出配置
+        self.enable_gif = self.config.get("enable_gif", False)  # 是否启用GIF输出
+        self.gif_interval = self.config.get("gif_interval", 5)  # 每N步记录一个快照用于GIF
+        self.gif_episode_interval = self.config.get("gif_episode_interval", 10)  # 每N轮输出一个GIF
+        self.gif_snapshots = [[] for _ in range(self.num_envs)]  # 每个环境的快照列表
+        self.episode_count_env0 = 0  # 第0个环境的已完成轮次计数
+        print(
+            f"GIF output enabled: {self.enable_gif}, snapshot interval: {self.gif_interval} steps, "
+            f"output interval: every {self.gif_episode_interval} episodes"
+        )
         
         
         # 绳子初始状态
@@ -146,6 +168,9 @@ class RLGamesEnv:
         
             # 向量化重置（性能更好）
             if reset_mask[0]:  # 如果第一个环境需要重置，清空其轨迹记录器
+                # 初始化首次reset不计入episode；仅统计已实际运行过的轮次
+                if self.step_counters[0].item() > 0:
+                    self.episode_count_env0 += 1
                 self.draw_payload_traj_list()
                 
             num_reset = reset_mask.sum().item()
@@ -258,6 +283,11 @@ class RLGamesEnv:
 
         # 奖励 + done
         self.done , info = self._check_done()
+        done_to_return = self.done.clone()
+        # 若第0个环境本步终止，强制补录一帧终止快照，确保GIF最后一帧显示真实终止原因
+        if self.done[0].item():
+            print(f"[DEBUG] Env0 done detected! last_done_reason_env0 = '{self.last_done_reason_env0}'")
+            self._record_gif_snapshot(force=True, done_reason_override=self.last_done_reason_env0)
         reward = self._compute_reward(action)
         self.reward += reward
         # print("total_rewards:", self.reward)
@@ -281,7 +311,7 @@ class RLGamesEnv:
                 self.reward_log[6].item(),
                 self.reward_log[7].item()
             )
-        return obs, reward, self.done, info
+        return obs, reward, done_to_return, info
 
     def get_number_of_agents(self):
         """rl-games 要求：返回 agent 数量"""
@@ -359,8 +389,9 @@ class RLGamesEnv:
         angle_rad = torch.acos(z_z_clamped)  # (B,)
         angle_deg = angle_rad * 180.0 / 3.14159265359  # (B,) 转换为度
         self.angles = angle_deg  # 保存角度
-        # 如果角度在20度内，奖励翻倍
-        new_point_reward = torch.where(angle_deg < 20, new_point_reward * 2, new_point_reward)
+        self.reward_log[6] = angle_deg[0]
+        # 如果角度在30度内，奖励翻倍
+        new_point_reward = torch.where(angle_deg < 30, new_point_reward * 2, new_point_reward)
         # 如果achieve_num没达到17就不给奖励
         new_point_reward = torch.where(achieve_num < 20, torch.zeros_like(new_point_reward), new_point_reward)
         self.achieve_num = achieve_num
@@ -447,58 +478,22 @@ class RLGamesEnv:
         )
         # drone_drone_dist_reward *= 0
         reward += drone_drone_dist_reward
-        
-        # 高度惩罚
-        height_reward = -abs(0.5 - p_l[:, 2])
-        # reward += height_reward * 0.1
         self.reward_log[4] = drone_obstacle_reward[0]
-        self.reward_log[5] = drone_drone_dist_reward[0]
-        
-        
-        
-        # 进度奖励
-        # pos_errornow = torch.norm(p_l - p_l_ref2, dim=1)
-        # reach = pos_errornow < 0.05
-        # last_progress = self.traj_progress.clone()
-        # self.traj_progress[reach] = self.current_point_indices[reach]
-        # first_reach = (self.traj_progress != last_progress) & (self.current_point_indices > 11)
-        # # 第一次到达了这个
-        # reward += first_reach.float() * 50
-
-        # 终止惩罚，到达轨迹点个数越多越好
-        # penalty_mask = (self.done & (self.env_done == 1) | (self.env_done == 6)|(self.env_done == 7))  # 因碰撞或拉力过大终止
-        # penalty_mask = self.done 
-        # traj_progress_reward = penalty_mask.float() * (self.traj_point_achieved.sum(dim=1)/100 - 1) * 300
-        # reward += traj_progress_reward
-        # self.reward_log[7] = traj_progress_reward[0]
-        # # 高度下降惩罚
-        # reward += (0.5-p_l[:, 2]) * -1 
-        # 终点距离奖励
-        end_pos = torch.tensor(self.ref_traj['Ref_xl'][-1][0:3], device=self.device)
-        dis_to_end = torch.norm(p_l - end_pos, dim=1)
-        self.end_pos_reward =  -dis_to_end
-        # reward += self.end_pos_reward
-        
-        # dis_to_end = torch.norm(p_l - torch.tensor(self.ref_traj['Ref_xl'][-1][0:3], device=self.device), dim=1)
-        # self.end_pos_reward = (0.99*self.last_dis - dis_to_end) * 10 
-        # self.last_dis = dis_to_end.clone()
-        # reward = self.end_pos_reward
-        # reward += 0.01
-        # 可选：添加额外奖励项
-        # 1. 到达目标点的奖励
-        # if pos_error.min() < 0.1:  # 到达目标附近
-        #     reward += 100 * dt
-    
+        self.reward_log[5] = drone_drone_dist_reward[0] 
         # 动作平滑奖励
         self.action_smoothness *= 0.1
         self.action_smoothness *= 0
         # progress_reward = self.config.get("progress_reward", 1)
         # reward += progress_reward * dt
         reward += self.action_smoothness
-        self.reward_log[6] = self.action_smoothness[0]
-        # print(f"action_smoothness: {self.action_smoothness[0].item():.4f}, end_pos_reward: {self.end_pos_reward[0].item():.4f}")
-        # print(f"Reward components : {reward_pos.mean().item():.6f}, {reward_vel.mean().item():.6f}, {reward_quat.mean().item():.6f}, {reward_omega.mean().item():.6f}")
-        
+        # 到达终点奖励，如果到达终点0.1m内就给500奖励
+        end_point_dist = torch.norm(p_l - self.ref_xl_end[:, 0:3], dim=1)
+        end_point_reward = torch.where(
+            end_point_dist < 0.1,
+            torch.full_like(end_point_dist, 500.0),
+            torch.zeros_like(end_point_dist)
+        )
+        reward += end_point_reward
         return reward
 
     def _check_done(self):
@@ -506,15 +501,37 @@ class RLGamesEnv:
         current_pos = self.payload.state[:, 0:3]   # (B, 3)
         # 每个环境一个 done 标志
         done = torch.zeros(B, dtype=torch.bool, device=self.device)
-        # NaN 检查：负载或绳子状态出现 NaN 则直接终止该环境
-        # payload_nan = torch.isnan(self.payload.state).any(dim=1)
-        # rope_state_flat = self.cable.state.reshape(B, -1)
-        # rope_nan = torch.isnan(rope_state_flat).any(dim=1)
-        # done = payload_nan | rope_nan
-        self.env_done[done] += 1
-        # 负载速度约束 大于3m/s
+        # 绳子碰撞检测，在绳子上取点，计算绳子点之间的最小距离，如果距离小于0.02m则认为碰撞
+        rope_collision = torch.zeros(B, dtype=torch.bool, device=self.device)
+        rope_collision_threshold = 0.02
+        if self.n_cables > 1:
+            q_l = self.payload.state[:, 6:10]  # (B, 4)
+            R_l = quat_to_rot(q_l)  # (B, 3, 3)
+            attach_world = torch.einsum('bij,nj->bni', R_l, self.r_i) + current_pos.unsqueeze(1)  # (B, N, 3)
+            drone_pos_xyz = self.drone_pos  # (B, N, 3)
+
+            # 在每根绳子上均匀取样，计算绳子-绳子最小点距
+            alphas = torch.linspace(0.1, 0.9, steps=6, device=self.device).view(1, 1, 6, 1)
+            rope_points = attach_world.unsqueeze(2) + alphas * (drone_pos_xyz.unsqueeze(2) - attach_world.unsqueeze(2))
+            # rope_points: (B, N, S, 3)
+            diff_points = rope_points[:, :, None, :, None, :] - rope_points[:, None, :, None, :, :]
+            rope_pair_dist = torch.norm(diff_points, dim=-1)  # (B, N, N, S, S)
+            min_pair_dist = rope_pair_dist.amin(dim=(3, 4))  # (B, N, N)
+
+            rope_mask = ~torch.eye(self.n_cables, dtype=torch.bool, device=self.device).unsqueeze(0)
+            min_pair_dist = min_pair_dist.masked_fill(~rope_mask, float('inf'))
+            self.min_rope_rope_dist = min_pair_dist.amin(dim=(1, 2))  # (B,)
+
+            rope_collision = self.min_rope_rope_dist < rope_collision_threshold
+            done |= rope_collision
+            self.env_done[done] += 1
+        else:
+            self.min_rope_rope_dist = torch.full((B,), float('inf'), dtype=torch.float32, device=self.device)
+
+        # 负载速度约束 大于3m/sy
         load_velocity = self.payload.state[:, 3:6]  # (B, 3)
-        done |= (torch.norm(load_velocity, dim=1) > 3.0)
+        load_velocity_violation = torch.norm(load_velocity, dim=1) > 3.0
+        done |= load_velocity_violation
         self.env_done[done] += 1
         # 无人机位置约束
         # pay_load_height = current_pos[:, 2]  # (B, N_cables)
@@ -548,6 +565,8 @@ class RLGamesEnv:
             # print("Payload heights:")
             # print("payload_state:", self.payload.state)
         # 3. 障碍物碰撞检测（假设 self.obstacle_pos 是 (N, 2)，平面上 N 个障碍物）
+        payload_obs_collision = torch.zeros(B, dtype=torch.bool, device=self.device)
+        drone_obs_collision = torch.zeros(B, dtype=torch.bool, device=self.device)
         if len(self.obstacle_pos) > 0:
             obs_pos = self.obstacle_pos.to(self.device)        # (N, 2)
             obs_pos = obs_pos.unsqueeze(0).expand(B, -1, -1)   # (B, N, 2)
@@ -556,7 +575,8 @@ class RLGamesEnv:
             payload_xy = current_pos[:, :2].unsqueeze(1)       # (B, 1, 2)
             dist_to_obs = torch.norm(payload_xy - obs_pos, dim=2)  # (B, N)
             self.payload_obstacle_min_dist, _ = torch.min(dist_to_obs, dim=1)            # (B,)
-            done |= (self.payload_obstacle_min_dist < (self.r_payload + self.obstacle_r + self.collision_tolerance))
+            payload_obs_collision = self.payload_obstacle_min_dist < (self.r_payload + self.obstacle_r + self.collision_tolerance)
+            done |= payload_obs_collision
             # if (min_dist < (self.r_payload + self.obstacle_r + self.collision_tolerance)).any():
             #     print("Min distances from payload to obstacles:", min_dist)
             self.env_done[done] += 1
@@ -566,7 +586,8 @@ class RLGamesEnv:
             dist_to_obs = torch.norm(drone_xy - obs_pos, dim=3)  # (B, N_cables, N)
             self.min_drone_obstacle_dist, _ = torch.min(dist_to_obs, dim=2)          # (B, N_cables)
             # self.min_drone_obstacle_dist = min_dist.min(dim=1).values - self.drone_radius - self.r_payload  # (B,)
-            done |= (self.min_drone_obstacle_dist < (self.drone_radius + self.obstacle_r + self.collision_tolerance)).any(dim=1)
+            drone_obs_collision = (self.min_drone_obstacle_dist < (self.drone_radius + self.obstacle_r + self.collision_tolerance)).any(dim=1)
+            done |= drone_obs_collision
             # if (min_dist < (self.drone_radius + self.obstacle_r + self.collision_tolerance)).any():
             #     print("Min distances from drones to obstacles:", min_dist)
             self.env_done[done] += 1
@@ -590,13 +611,15 @@ class RLGamesEnv:
 
         collision = dist_masked < collision_threshold  # (B, N, N)
         # 若任意两架无人机碰撞，则该环境 done = True
-        done |= collision.any(dim=(1, 2))
+        drone_drone_collision = collision.any(dim=(1, 2))
+        done |= drone_drone_collision
         
         self.env_done[done] += 1
 
                     
         # 4. 绳子拉力终止条件
-        done |= ((self.cable.T > self.t_max) | (self.cable.T < 0.0)).any(dim=1)
+        tension_violation = ((self.cable.T > self.t_max) | (self.cable.T < 0.0)).any(dim=1)
+        done |= tension_violation
         # if (self.cable.T > self.t_max).any():
         #     print("Max cable tensions:", self.cable.T.max(dim=1).values)
         self.env_done[done] += 1
@@ -613,7 +636,8 @@ class RLGamesEnv:
         # if done.all():
         #     print("Max cable tensions:") 
         # 时间终止条件
-        done |= (self.current_point_indices >= len(self.ref_traj['Ref_xl']) - 1)
+        time_limit_reached = self.current_point_indices >= len(self.ref_traj['Ref_xl']) - 1
+        done |= time_limit_reached
         self.env_done[done] += 1
         # 离终点距离最大偏移终止条件
         # dis_to_end = torch.norm(current_pos - torch.tensor(self.ref_traj['Ref_xl'][-1][0:3], device=self.device), dim=1)
@@ -621,8 +645,23 @@ class RLGamesEnv:
         # 偏离轨迹过远终止条件，
         pos_error_all_min = self.pos_error_all.min(dim=1).values
         # done |= (self.pos_error_1 > 1.0)
-        done |= (pos_error_all_min > 0.2)
+        traj_deviation = pos_error_all_min > 0.2
+        done |= traj_deviation
         self.env_done[done] += 1
+
+        # 记录第0个环境最后一次check_done触发原因，用于GIF文本展示
+        env0_reason_flags = {
+            "Rope-Rope": bool(rope_collision[0].item()),
+            "LoadVel>3.0": bool(load_velocity_violation[0].item()),
+            "Payload-Obstacle": bool(payload_obs_collision[0].item()),
+            "Drone-Obstacle": bool(drone_obs_collision[0].item()),
+            "Drone-Drone": bool(drone_drone_collision[0].item()),
+            "CableTension": bool(tension_violation[0].item()),
+            "TimeLimit": bool(time_limit_reached[0].item()),
+            "TrajDeviation": bool(traj_deviation[0].item()),
+        }
+        active_reasons = [k for k, v in env0_reason_flags.items() if v]
+        self.last_done_reason_env0 = " | ".join(active_reasons) if active_reasons else "running"
             
         info = []
         return done, info
@@ -710,11 +749,311 @@ class RLGamesEnv:
                 )
             except Exception as e:
                 print(f"Visualization error: {e}")
+    
+    def _record_gif_snapshot(self, force=False, done_reason_override=None):
+        """记录完整环境快照（第0个环境）。
+
+        默认每隔gif_interval步记录；当force=True时无视间隔强制记录（用于终止瞬间补帧）。
+        """
+        if not self.enable_gif:
+            return
+        
+        # 每隔gif_interval步记录一个快照
+        if force or (self.step_counters[0].item() % self.gif_interval == 0):
+            last_reason = done_reason_override if done_reason_override is not None else self.last_done_reason_env0
+            if force:
+                print(f"[DEBUG] Recording terminal snapshot with reason: '{last_reason}'")
+            snapshot = {
+                'step': self.step_counters[0].item(),
+                'payload_state': self.payload.state[0].cpu().clone(),
+                'payload_traj': self.payload_traj_list[0].copy(),
+                'payload_quat_traj': self.payload_quat_traj_list[0].copy(),
+                'drone_pos': self.drone_pos[0].cpu().clone() if self.drone_pos is not None else None,
+                'current_point_indices': self.current_point_indices[0].item(),
+                'achieve_num': self.achieve_num[0].item(),
+                'reward': self.reward[0].item(),
+                'env_done': self.env_done[0].item(),
+                'last_done_reason': last_reason,
+                'cable_tensions': self.cable.T[0].cpu().clone(),
+                'pos_error_all': self.pos_error_all[0].cpu().clone(),
+                'payload_obstacle_min_dist': self.payload_obstacle_min_dist[0].item(),
+                'min_drone_obstacle_dist': self.min_drone_obstacle_dist[0].min().item() if len(self.min_drone_obstacle_dist[0]) > 0 else 0.0,
+                'min_drone_drone_dist': self.min_drone_drone_dist[0].item(),
+                'min_rope_rope_dist': self.min_rope_rope_dist[0].item(),
+            }
+            self.gif_snapshots[0].append(snapshot)
+    
+    def _generate_and_save_gif(self):
+        """从所有快照生成GIF动画"""
+        try:
+            from PIL import Image
+        except ImportError:
+            print("Warning: PIL not available. Installing pillow...")
+            import subprocess
+            subprocess.check_call(['pip', 'install', 'pillow'])
+            from PIL import Image
+        
+        if len(self.gif_snapshots[0]) < 2:
+            print("Not enough snapshots to create GIF (need at least 2)")
+            return
+        
+        import tempfile
+        save_dir = self.payload_output_dir
+        os.makedirs(save_dir, exist_ok=True)
+        
+        # 为每个快照临时保存图像
+        frames = []
+        temp_files = []
+        
+        try:
+            for i, snapshot in enumerate(self.gif_snapshots[0]):
+                # 生成单个快照的图像
+                fig = self._generate_snapshot_frame(snapshot, i, len(self.gif_snapshots[0]))
+                
+                # 保存为临时图像
+                with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
+                    temp_files.append(tmp.name)
+                    plt.savefig(tmp.name, dpi=100, bbox_inches='tight')
+                    plt.close(fig)
+                
+                # 读取为PIL Image
+                frames.append(Image.open(temp_files[-1]))
+            
+            # 保存为GIF
+            timestamp = datetime.now().strftime("%m%d_%H%M%S")
+            gif_filename = f"trajectory_animation_{timestamp}.gif"
+            gif_filepath = os.path.join(save_dir, gif_filename)
+            
+            # 创建GIF，每帧显示500ms
+            frames[0].save(
+                gif_filepath,
+                save_all=True,
+                append_images=frames[1:],
+                duration=500,  # milliseconds per frame
+                loop=0  # infinite loop
+            )
+            
+            print(f"GIF animation saved to: {gif_filepath}")
+            print(f"Total frames: {len(frames)}")
+            
+        finally:
+            # 清理临时文件
+            for tmp_file in temp_files:
+                try:
+                    os.remove(tmp_file)
+                except:
+                    pass
+    
+    def _generate_snapshot_frame(self, snapshot, frame_idx, total_frames):
+        """为单个快照生成图像框架 - 完全复用原始绘图逻辑"""
+        step = snapshot['step']
+        payload_traj = snapshot['payload_traj']
+        payload_quat_traj = snapshot['payload_quat_traj']
+        current_point_indices = snapshot['current_point_indices']
+        achieve_num = snapshot['achieve_num']
+        reward = snapshot['reward']
+        last_done_reason = snapshot.get('last_done_reason', 'running')
+        
+        fig = plt.figure(figsize=(12, 8))
+        ax = fig.add_subplot(111, projection='3d')
+        
+        # 只绘制第一个环境的轨迹
+        env_idx = 0
+        if len(payload_traj) > 1:
+            traj = np.array(payload_traj)
+            ax.plot(traj[:, 0], traj[:, 1], traj[:, 2],
+                    color='blue', label='Actual Trajectory', linewidth=2, alpha=0.8)
+            ax.scatter(traj[::10, 0], traj[::10, 1], traj[::10, 2],
+                       color='purple', marker='o', s=50, alpha=0.8, label='Marker (every 10 pts)')
+            ax.scatter(traj[0, 0], traj[0, 1], traj[0, 2],
+                       color='green', marker='o', s=100, alpha=0.9, label='Start')
+            ax.scatter(traj[-1, 0], traj[-1, 1], traj[-1, 2],
+                       color='red', marker='s', s=100, alpha=0.9, label='End')
+            end_x, end_y, end_z = traj[-1]
+            ax.plot([end_x, end_x], [end_y, end_y], [0, end_z],
+                    color='gray', linestyle='--', linewidth=1.5, alpha=0.7)
+
+        # 绘制负载圆与挂载点
+        attach_world = None
+        p_load = None
+        try:
+            traj_np = np.array(payload_traj)
+            if len(traj_np) > 0:
+                p_load = traj_np[-1]
+                if len(payload_quat_traj) > 0:
+                    q_end = torch.from_numpy(payload_quat_traj[-1]).unsqueeze(0)
+                    R_l = quat_to_rot(q_end).squeeze(0).cpu().numpy()
+                else:
+                    R_l = np.eye(3)
+                
+                circle_radius = float(self.r_payload) if self.r_payload else 0.2
+                theta = np.linspace(0, 2*np.pi, 60)
+                circle_local = np.stack([circle_radius*np.cos(theta),
+                                        circle_radius*np.sin(theta),
+                                        np.zeros_like(theta)], axis=1)
+                circle_world = (R_l @ circle_local.T).T + p_load
+                ax.plot(circle_world[:,0], circle_world[:,1], circle_world[:,2],
+                        color='magenta', linewidth=2, alpha=0.9, label='Payload (circle)')
+                try:
+                    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+                    verts = [list(circle_world)]
+                    poly = Poly3DCollection(verts, alpha=0.15, facecolor='magenta', edgecolor=None)
+                    ax.add_collection3d(poly)
+                except Exception:
+                    pass
+
+                # 挂载点
+                r_i_local = self.r_i.cpu().numpy()
+                attach_world = (R_l @ r_i_local.T).T + p_load
+                ax.scatter(attach_world[:,0], attach_world[:,1], attach_world[:,2],
+                           color='red', marker='o', s=80, label='Attachment points', edgecolors='black')
+                for aw in attach_world:
+                    ax.plot([p_load[0], aw[0]], [p_load[1], aw[1]], [p_load[2], aw[2]],
+                            color='red', linestyle='--', linewidth=1.0, alpha=0.6)
+        except Exception as e:
+            pass
+
+        # 参考轨迹（3D）
+        if hasattr(self, 'ref_position') and self.ref_position is not None:
+            ref_traj = np.array(self.ref_position)
+            ax.plot(ref_traj[:, 0], ref_traj[:, 1], ref_traj[:, 2],
+                    'k--', linewidth=2, alpha=0.6, label='Reference Trajectory')
+            ax.scatter(ref_traj[::10, 0], ref_traj[::10, 1], ref_traj[::10, 2],
+                       color='purple', marker='^', s=50, alpha=0.8)
+            ax.plot(ref_traj[:, 0], ref_traj[:, 1], np.zeros_like(ref_traj[:, 2]),
+                    color='gray', linestyle='--', linewidth=1.5, alpha=0.5,
+                    label='Ref Trajectory Projection')
+            
+            # 参考轨迹当前点标记
+            ref_idx = min(current_point_indices, len(ref_traj) - 1)
+            if ref_idx < len(ref_traj):
+                ref_point = ref_traj[ref_idx]
+                ax.scatter(ref_point[0], ref_point[1], ref_point[2],
+                           color='cyan', marker='*', s=300, alpha=1.0,
+                           edgecolors='black', linewidths=2, label='Current Ref Point')
+                ax.text(ref_point[0], ref_point[1], ref_point[2] + 0.15,
+                        f"Ref[{ref_idx}]", color='cyan', fontsize=9, weight='bold', ha='center')
+
+        # 无人机（3D 圆盘）
+        drone_circle_radius = float(self.drone_radius) if hasattr(self, 'drone_radius') else 0.125
+        if 'drone_pos' in snapshot and snapshot['drone_pos'] is not None:
+            try:
+                drone_positions = snapshot['drone_pos'].cpu().numpy()
+                drone_color = 'orange'
+                theta = np.linspace(0, 2*np.pi, 40)
+                for i, pos in enumerate(drone_positions):
+                    circle_xy = np.stack([drone_circle_radius * np.cos(theta) + pos[0],
+                                          drone_circle_radius * np.sin(theta) + pos[1],
+                                          np.full_like(theta, pos[2])], axis=1)
+                    ax.plot(circle_xy[:,0], circle_xy[:,1], circle_xy[:,2],
+                            color=drone_color, linewidth=2, alpha=0.9,
+                            label='Drones' if i == 0 else None)
+                    try:
+                        from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+                        verts = [list(circle_xy)]
+                        poly = Poly3DCollection(verts, alpha=0.2, facecolor=drone_color, edgecolor=None)
+                        ax.add_collection3d(poly)
+                    except Exception:
+                        pass
+
+                    if attach_world is not None and i < attach_world.shape[0]:
+                        aw = attach_world[i]
+                        ax.plot([pos[0], aw[0]], [pos[1], aw[1]], [pos[2], aw[2]],
+                                color=drone_color, linestyle='-', linewidth=1.5, alpha=0.6)
+                    else:
+                        if p_load is not None:
+                            ax.plot([pos[0], p_load[0]], [pos[1], p_load[1]], [pos[2], p_load[2]],
+                                    color=drone_color, linestyle='-', linewidth=1.5, alpha=0.6)
+            except Exception as e:
+                pass
+
+        # 障碍物（3D）- 完整的上下圆圈
+        if len(self.obstacle_pos) > 0:
+            for i, obs_pos in enumerate(self.obstacle_pos.cpu().numpy()):
+                ax.plot([obs_pos[0], obs_pos[0]], [obs_pos[1], obs_pos[1]], [0, 3],
+                        'r-', linewidth=4, alpha=0.8, label=f'Obstacle {i+1}' if i == 0 else "")
+                theta = np.linspace(0, 2*np.pi, 50)
+                x_circle = obs_pos[0] + self.obstacle_r * np.cos(theta)
+                y_circle = obs_pos[1] + self.obstacle_r * np.sin(theta)
+                z_circle = np.zeros_like(x_circle)
+                ax.plot(x_circle, y_circle, z_circle, 'r-', alpha=0.5, linewidth=1)
+                z_circle_top = np.full_like(x_circle, 3)
+                ax.plot(x_circle, y_circle, z_circle_top, 'r-', alpha=0.5, linewidth=1)
+
+        # 3D 图属性 & 保存
+        ax.set_xlabel('X (m)')
+        ax.set_ylabel('Y (m)')
+        ax.set_zlabel('Z (m)')
+        
+        # 获取参考轨迹状态信息
+        ref_idx = min(current_point_indices, len(self.ref_traj['Ref_xl']) - 1)
+        ref_state = self.ref_traj['Ref_xl'][ref_idx]
+        payload_state = snapshot['payload_state']
+        cable_tensions = snapshot['cable_tensions']
+        
+        # 计算距离信息
+        payload_to_obs_dist = snapshot['payload_obstacle_min_dist'] - self.r_payload - self.obstacle_r
+        drone_to_obs_dist = snapshot['min_drone_obstacle_dist'] - self.drone_radius - self.obstacle_r
+        drone_to_drone_dist = snapshot['min_drone_drone_dist']
+        rope_to_rope_dist = snapshot.get('min_rope_rope_dist', float('inf'))
+        pos_error_tensor = snapshot['pos_error_all']
+        if isinstance(pos_error_tensor, torch.Tensor):
+            min_pos_error_all = pos_error_tensor.min().item()
+        else:
+            min_pos_error_all = np.array(pos_error_tensor).min()
+        
+        # 构建详细的状态信息文本
+        ps = payload_state
+        ct = cable_tensions
+        state_text = (
+            f"Actual Payload State:\n"
+            f"Pos: [{ps[0].item() if hasattr(ps[0], 'item') else ps[0]:.2f}, {ps[1].item() if hasattr(ps[1], 'item') else ps[1]:.2f}, {ps[2].item() if hasattr(ps[2], 'item') else ps[2]:.2f}]\n"
+            f"Vel: [{ps[3].item() if hasattr(ps[3], 'item') else ps[3]:.2f}, {ps[4].item() if hasattr(ps[4], 'item') else ps[4]:.2f}, {ps[5].item() if hasattr(ps[5], 'item') else ps[5]:.2f}]\n"
+            f"Quat: [{ps[6].item() if hasattr(ps[6], 'item') else ps[6]:.2f}, {ps[7].item() if hasattr(ps[7], 'item') else ps[7]:.2f}, {ps[8].item() if hasattr(ps[8], 'item') else ps[8]:.2f}, {ps[9].item() if hasattr(ps[9], 'item') else ps[9]:.2f}]\n"
+            f"Omega: [{ps[10].item() if hasattr(ps[10], 'item') else ps[10]:.2f}, {ps[11].item() if hasattr(ps[11], 'item') else ps[11]:.2f}, {ps[12].item() if hasattr(ps[12], 'item') else ps[12]:.2f}]\n\n"
+            f"Ref Payload State [idx={ref_idx}]:\n"
+            f"Pos: [{ref_state[0]:.2f}, {ref_state[1]:.2f}, {ref_state[2]:.2f}]\n"
+            f"Vel: [{ref_state[3]:.2f}, {ref_state[4]:.2f}, {ref_state[5]:.2f}]\n"
+            f"Quat: [{ref_state[6]:.2f}, {ref_state[7]:.2f}, {ref_state[8]:.2f}, {ref_state[9]:.2f}]\n"
+            f"Omega: [{ref_state[10]:.2f}, {ref_state[11]:.2f}, {ref_state[12]:.2f}]\n\n"
+            f"Cable Tensions: [{ct[0].item() if hasattr(ct[0], 'item') else ct[0]:.2f}, {ct[1].item() if hasattr(ct[1], 'item') else ct[1]:.2f}, {ct[2].item() if hasattr(ct[2], 'item') else ct[2]:.2f}, {ct[3].item() if hasattr(ct[3], 'item') else ct[3]:.2f}]\n\n"
+            f"Distance Info:\n"
+            f"Payload-Obs: {payload_to_obs_dist:.3f}m\n"
+            f"Drone-Obs(min): {drone_to_obs_dist:.3f}m\n"
+            f"Drone-Drone(min): {drone_to_drone_dist:.3f}m\n"
+            f"Rope-Rope(min): {rope_to_rope_dist:.3f}m\n"
+            f"Min Dist to Traj: {min_pos_error_all:.3f}m\n"
+            f"Last CheckDone: {last_done_reason}"
+        )
+        
+        # 添加状态文本info框到左上角
+        ax.text2D(0.02, 0.98, state_text, transform=ax.transAxes,
+                  fontsize=6, verticalalignment='top',
+                  bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.7))
+        
+        # 详细标题
+        common_title = (
+            f'Payload Trajectory - Environment 0\n'
+            f'Frame: {frame_idx+1}/{total_frames} | Steps: {step} | '
+            f'Progress: {achieve_num} | Reward: {reward:.2f}'
+        )
+        ax.set_title(common_title, fontsize=14)
+        ax.grid(True)
+        ax.set_xlim([-1, 3])
+        ax.set_ylim([-1, 3])
+        ax.set_zlim([0, 4])
+        
+        return fig
+    
     def _record_payload_trajectories(self):
         """记录第一个环境的负载轨迹"""
         self.payload_traj_list[0].append(self.payload.state[0, 0:3].cpu().numpy())
         # 同步记录四元数，便于在终点正确绘制负载圆与挂载点
         self.payload_quat_traj_list[0].append(self.payload.state[0, 6:10].cpu().numpy())
+        # 如果启用了GIF，记录快照
+        if self.enable_gif:
+            print(f"[DEBUG] Regular snapshot recorded (step: {self.step_counters[0].item()})")
+        self._record_gif_snapshot()
 
     def draw_payload_traj_list(self):
         """绘制第一个环境的负载3D轨迹并保存到results/payload目录
@@ -724,13 +1063,39 @@ class RLGamesEnv:
            - 无人机用圆表示，半径由 self.drone_radius 指定（默认 0.125）
            - 在绘制完 3D 图后，额外绘制一张俯视图（XY 平面投影），负载/无人机/障碍物用不同颜色圆圈
            - 两张图片都保存到 results/payload 目录，文件名带时间戳
-        """
+           
+           如果启用了GIF，则生成所有快照的图像并合成为GIF"""
+        
+        # 如果启用了GIF且有快照，按轮次间隔生成GIF
+        if self.enable_gif and len(self.gif_snapshots[0]) > 0:
+            print(f"[DEBUG] GIF enabled, snapshots count: {len(self.gif_snapshots[0])}, episode: {self.episode_count_env0}, interval: {self.gif_episode_interval}")
+            if self.episode_count_env0 % self.gif_episode_interval == 0:
+                print(f"[DEBUG] Generating GIF at episode {self.episode_count_env0}")
+                self._generate_and_save_gif()
+                print(
+                    f"Environment 0 GIF generated at episode {self.episode_count_env0} "
+                    f"(every {self.gif_episode_interval} episodes)"
+                )
+            else:
+                print(
+                    f"Skip GIF at episode {self.episode_count_env0}; "
+                    f"will output every {self.gif_episode_interval} episodes"
+                )
+            # 清空快照列表
+            self.gif_snapshots[0].clear()
+            # 清空轨迹记录
+            self.payload_traj_list[0].clear()
+            self.payload_quat_traj_list[0].clear()
+            print("Environment 0 trajectory/snapshot record cleared")
+            return
+        
+        # 原有的静态图片输出逻辑
         if not self.payload_traj_list or len(self.payload_traj_list[0]) == 0:
             print("No trajectory data to plot for environment 0")
             return
 
         # 创建保存目录
-        save_dir = "results/payload"
+        save_dir = self.payload_output_dir
         os.makedirs(save_dir, exist_ok=True)
 
         # ----- 3D 图 -----

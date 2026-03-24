@@ -27,8 +27,8 @@ class PayloadDynamicsSimBatch:
         
         # base inertia about GC (or COM if no offset). Here assume diag provided or default disk.
         # If cfg provides Jlcom_diag, use it; else disk as you did.
-        I_x = 0.5 * self.m1 * self.rl ** 2
-        I_y = 0.5 * self.m1 * self.rl ** 2
+        I_x = 0.25 * self.m1 * self.rl ** 2
+        I_y = 0.25 * self.m1 * self.rl ** 2
         I_z = 0.50 * self.m1 * self.rl ** 2
         self.J_lcom = torch.diag(torch.tensor([I_x, I_y, I_z], device=self.device, dtype=torch.float32))
 

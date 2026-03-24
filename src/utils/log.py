@@ -54,26 +54,27 @@ class TrainingLogger:
             f.write(f"Position Error Count: {pos_error_count}\n")
             f.write(f"Progress Reward: {progress_reward}\n")
             f.write("-" * 50 + "\n")
-            f.write("max_progress,env1_Reward,Position,Velocity,Quaternion,Angular_Velocity,drone_payload,drone_drone,Action_Smoothness,Trajectory_Progress_Reward\n")
+            f.write("Timestamp,max_progress,env1_Reward,Position,Velocity,Quaternion,Angular_Velocity,drone_payload,drone_drone,Tilt_Angle_Deg,New_Point_Reward\n")
 
-    def log_step(self, traj_progress,reward1, pos, vel, quat, omega, drone_payload, drone_drone, action_smoothness, traj_progress_reward):
+    def log_step(self, traj_progress, reward1, pos, vel, quat, omega, drone_payload, drone_drone, tilt_angle_deg, new_point_reward):
         """
         记录单步训练数据
         
         Args:
             traj_progress: 当前轨迹进度
+            reward1: 当前总奖励
             pos: 位置奖励
             vel: 速度奖励
             quat: 四元数奖励
             omega: 角速度奖励
             drone_payload: 无人机负载奖励
             drone_drone: 无人机间奖励
-            action_smoothness: 动作平滑度奖励
-            traj_progress_reward: 轨迹进度奖励
+            tilt_angle_deg: 负载倾斜角（度，对应reward_log[6]）
+            new_point_reward: 新轨迹点奖励（对应reward_log[7]）
         """
         timestamp = datetime.now().strftime("%m-%d %H:%M:%S")
         with open(self.log_file, 'a') as f:
-            f.write(f"{timestamp},{traj_progress},{reward1:.6f},{pos:.6f},{vel:.6f},{quat:.6f},{omega:.6f},{drone_payload:.6f},{drone_drone:.6f},{action_smoothness:.6f},{traj_progress_reward:.6f}\n")
+            f.write(f"{timestamp},{traj_progress},{reward1:.6f},{pos:.6f},{vel:.6f},{quat:.6f},{omega:.6f},{drone_payload:.6f},{drone_drone:.6f},{tilt_angle_deg:.6f},{new_point_reward:.6f}\n")
 
     def log_episode(self, episode, max_reward, episode_reward=None):
         """

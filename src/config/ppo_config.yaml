@@ -86,8 +86,8 @@ params:
 
 
     # === Logging / saving ===
-    save_best_after: 50
-    save_frequency: 1
+    save_best_after: 100000000  # 实际禁用按reward保存
+    save_frequency: 1000        # 每1000个epoch固定保存一次
     print_stats: True
     train_dir: runs
     log_path: runs/

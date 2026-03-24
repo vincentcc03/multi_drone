@@ -8,6 +8,16 @@ import matplotlib.pyplot as plt
 import sys
 import os
 
+
+def _find_header_line(log_file):
+    """定位CSV表头行，兼容旧版和新版日志格式。"""
+    with open(log_file, 'r', encoding='utf-8', errors='ignore') as f:
+        for idx, line in enumerate(f):
+            s = line.strip()
+            if s.startswith('Timestamp,') or s.startswith('max_progress,'):
+                return idx
+    return None
+
 def plot_reward_from_log(log_file):
     """
     从日志文件读取数据并绘制所有列的图像
@@ -15,18 +25,30 @@ def plot_reward_from_log(log_file):
     Args:
         log_file: 日志文件路径
     """
-    # 读取 CSV 文件（跳过前面的配置行）
+    # 读取 CSV 文件（自动定位表头行）
     try:
-        df = pd.read_csv(log_file, skiprows=15)  # 跳过头部配置行
+        header_line = _find_header_line(log_file)
+        if header_line is None:
+            print("未找到日志数据表头（期待以 Timestamp 或 max_progress 开头）")
+            return
+        df = pd.read_csv(log_file, skiprows=header_line)
     except Exception as e:
         print(f"读取文件失败: {e}")
         return
     
-    # 获取所有列
-    columns_to_plot = list(df.columns)
+    # 仅保留可数值化的列，跳过时间戳等字符串列
+    numeric_df = pd.DataFrame(index=df.index)
+    for col in df.columns:
+        if str(col).strip().lower() == 'timestamp':
+            continue
+        series_num = pd.to_numeric(df[col], errors='coerce')
+        if series_num.notna().sum() > 0:
+            numeric_df[col] = series_num
+
+    columns_to_plot = list(numeric_df.columns)
     
     if not columns_to_plot:
-        print(f"没有可绘制的数据列")
+        print("没有可绘制的数值列")
         return
     
     num_cols = len(columns_to_plot)
@@ -47,7 +69,10 @@ def plot_reward_from_log(log_file):
     # 绘制每一列的数据
     for idx, col in enumerate(columns_to_plot):
         ax = axes[idx]
-        data = df[col].values
+        data = numeric_df[col].dropna().values
+        if len(data) == 0:
+            ax.set_visible(False)
+            continue
         mean_val = data.mean()
         
         ax.plot(data, linewidth=1.5, alpha=0.8, color='steelblue', label='Data')
