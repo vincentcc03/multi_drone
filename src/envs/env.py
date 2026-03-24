@@ -342,6 +342,25 @@ class RLGamesEnv:
         achieve_num = self.traj_point_achieved.sum(dim=1)  # (B,)
         mask = max_id > pre_max_idx
         new_point_reward = mask.float() * 10
+        # 计算负载的俯仰角和滚转角（不包含绕Z轴的旋转Yaw），单位为度
+        R_l = quat_to_rot(q_l)  # (B, 3, 3) 负载旋转矩阵
+        # 提取负载Z轴在世界坐标系中的方向
+        z_axis_world = R_l[:, :, 2]  # (B, 3)，即 [R[2,0], R[2,1], R[2,2]]
+        
+        # 俯仰角 = arcsin(z_y) 或 arccos(sqrt(z_x^2 + z_z^2))
+        # 滚转角 = arctan2(-z_x, z_z)
+        # 总的倾斜角（不含Yaw）= arccos(z_z)
+        z_x = z_axis_world[:, 0]  # (B,)
+        z_y = z_axis_world[:, 1]  # (B,)
+        z_z = z_axis_world[:, 2]  # (B,)
+        
+        # 计算不含水平旋转的倾斜角：arccos(z_z)
+        z_z_clamped = torch.clamp(z_z, -1.0, 1.0)
+        angle_rad = torch.acos(z_z_clamped)  # (B,)
+        angle_deg = angle_rad * 180.0 / 3.14159265359  # (B,) 转换为度
+        self.angles = angle_deg  # 保存角度
+        # 如果角度在20度内，奖励翻倍
+        new_point_reward = torch.where(angle_deg < 20, new_point_reward * 2, new_point_reward)
         # 如果achieve_num没达到17就不给奖励
         new_point_reward = torch.where(achieve_num < 20, torch.zeros_like(new_point_reward), new_point_reward)
         self.achieve_num = achieve_num
@@ -429,9 +448,6 @@ class RLGamesEnv:
         # drone_drone_dist_reward *= 0
         reward += drone_drone_dist_reward
         
-        # 角度惩罚
-        angle_reward = -self.angles*0.4
-        # reward += angle_reward
         # 高度惩罚
         height_reward = -abs(0.5 - p_l[:, 2])
         # reward += height_reward * 0.1

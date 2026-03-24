@@ -9,7 +9,7 @@ m2 : 0.25  # the added mass [kg]
 ml : 0.70  # the total load mass [kg]
 mq : 0.25  # the quadrotor mass [kg]
 fmax : 0.75*9.8 # the quadrotor maximum thrust [N]
-r_g: [0.1, 0, 0]         # 负载重心偏移
+r_g: [0, 0, 0]         # 负载重心偏移
 g: 9.8                   # 重力加速度
 r_payload: 0.25        # 负载半径 (m)
 
